@@ -89,6 +89,11 @@ int PHTrackCleaner::process_event(PHCompositeNode * /*topNode*/)
     {
       tpc_id = trk->get_tpc_seed_id();
     }
+    // an id pointing at an empty slot means no seed (see the Si seed note below)
+    if (tpc_id != UINT_MAX && !_tpc_seed_map->get(tpc_id))
+    {
+      tpc_id = UINT_MAX;
+    }
     if (tpc_id == UINT_MAX)
     {
       continue;
@@ -102,6 +107,12 @@ int PHTrackCleaner::process_event(PHCompositeNode * /*topNode*/)
     else if (trk->get_silicon_seed_id() < _silicon_seed_map->size())
     {
       si_id = trk->get_silicon_seed_id();
+    }
+    // slim (v5) TPC-only tracks store find(nullptr) as their Si seed id, i.e. the index
+    // of the first empty slot in the Si seed container; treat empty slots as no Si seed
+    if (si_id != UINT_MAX && !_silicon_seed_map->get(si_id))
+    {
+      si_id = UINT_MAX;
     }
 
     cands.push_back({id, tpc_id, si_id, q, trk->get_ndf()});
