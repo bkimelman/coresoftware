@@ -16,11 +16,26 @@
 #include <phool/getClass.h>
 #include <phool/phool.h>
 
+#include <algorithm>  // for sort
+#include <climits>    // for UINT_MAX
 #include <cmath>     // for sqrt, fabs, atan2, cos
 #include <iostream>  // for operator<<, basic_ostream
 #include <map>       // for map
 #include <set>       // for _Rb_tree_const_iterator
 #include <utility>   // for pair, make_pair
+#include <vector>    // for vector
+
+namespace
+{
+  struct Candidate
+  {
+    unsigned int track_id{0};
+    unsigned int tpc_id{UINT_MAX};
+    unsigned int si_id{UINT_MAX};
+    double quality{0};
+    unsigned int ndf{0};
+  };
+}  // namespace
 
 //____________________________________________________________________________..
 PHTrackCleaner::PHTrackCleaner(const std::string &name)
@@ -57,151 +72,116 @@ int PHTrackCleaner::process_event(PHCompositeNode * /*topNode*/)
   unsigned int good_track = 0;  // for diagnostic output only
   unsigned int ok_track = 0;    // tracks to keep
 
-  std::multimap<unsigned int, unsigned int> tpcid_track_mmap;
-  std::set<unsigned int> tpc_id_set;
+  std::vector<Candidate> cands;
   // loop over the fitted tracks
-  for (auto &it : *_track_map)
+  for (auto &[id, trk] : *_track_map)
   {
-    auto track_id = it.first;
-    auto track = it.second;
-    if (!track)
+    if (!trk || trk->get_ndf() == UINT_MAX || trk->get_ndf() <= min_ndf) continue;
+    const double q = trk->get_chisq() / trk->get_ndf();
+    if (q >= 2 * quality_cut) continue;
+
+    unsigned int tpc_id = UINT_MAX;
+    if (auto *t = trk->get_tpc_seed())
+    {
+      tpc_id = _tpc_seed_map->find(t);
+    }
+    else if (trk->get_tpc_seed_id() < _tpc_seed_map->size())
+    {
+      tpc_id = trk->get_tpc_seed_id();
+    }
+    if (tpc_id == UINT_MAX)
     {
       continue;
     }
 
-    auto *tpc_seed = getTpcSeed(track);
-    unsigned int tpc_index = _tpc_seed_map->find(tpc_seed);
+    unsigned int si_id = UINT_MAX;
+    if (auto *s = trk->get_silicon_seed())
+    {
+      si_id = _silicon_seed_map->find(s);
+    }
+    else if (trk->get_silicon_seed_id() < _silicon_seed_map->size())
+    {
+      si_id = trk->get_silicon_seed_id();
+    }
 
-    auto tpc_track_pair = std::make_pair(tpc_index, track_id);
-
-    tpc_id_set.insert(tpc_index);
-    tpcid_track_mmap.insert(tpc_track_pair);
+    cands.push_back({id, tpc_id, si_id, q, trk->get_ndf()});
   }
 
   if (Verbosity() > 0)
   {
-    std::cout << " tpcid_track_mmap  size " << tpcid_track_mmap.size() << std::endl;
+    std::cout << " track candidate  size " << cands.size() << std::endl;
   }
 
-  // loop over the TPC seed ID's
+  // sort candidates by smallest quality, then largest ndf, then lowest track index
+  std::sort(cands.begin(), cands.end(), [](const Candidate &a, const Candidate &b)
+            { return a.quality != b.quality ? a.quality < b.quality : (a.ndf != b.ndf ? a.ndf > b.ndf : a.track_id < b.track_id); });
 
-  for (unsigned int tpc_id : tpc_id_set)
+  std::set<unsigned int> usedTpc;
+  std::set<unsigned int> usedSi;
+  std::set<TrkrDefs::cluskey> usedClus;  // optional cluster-level lock
+  std::set<unsigned int> candTpc;        // TPC seeds with at least one candidate
+
+  unsigned int n_rej_si = 0;    // candidates rejected by the Si seed lock
+  unsigned int n_rej_clus = 0;  // candidates rejected by the cluster lock
+
+  for (const auto &c : cands)
   {
+    candTpc.insert(c.tpc_id);
+    // move on if TPC seed has been used already
+    if (usedTpc.contains(c.tpc_id))
+    {
+      continue;
+    }
+    // move on if Si seed exists, running with mutually exclusive matching, and Si seed was already used
+    if (c.si_id != UINT_MAX && m_si_seed_exclusive && usedSi.contains(c.si_id))
+    {
+      n_rej_si++;
+      continue;
+    }
+    const TrackSeed *si_seed = (c.si_id != UINT_MAX) ? _silicon_seed_map->get(c.si_id) : nullptr;
+    if (si_seed && m_cluster_exclusive && std::ranges::any_of(si_seed->begin_cluster_keys(), si_seed->end_cluster_keys(), [&](TrkrDefs::cluskey k)
+                                                              { return usedClus.contains(k); }))
+    {
+      n_rej_clus++;
+      continue;
+    }
+    track_keep_list.insert(c.track_id);
+    usedTpc.insert(c.tpc_id);
+    // only add Si to used list if Si exists
+    if (c.si_id != UINT_MAX)
+    {
+      usedSi.insert(c.si_id);
+      if (m_cluster_exclusive && si_seed)
+      {
+        usedClus.insert(si_seed->begin_cluster_keys(), si_seed->end_cluster_keys());
+      }
+    }
+    ok_track++;
+    if (c.quality < quality_cut)
+    {
+      good_track++;
+    }
+
     if (Verbosity() > 1)
     {
-      std::cout << " TPC ID " << tpc_id << std::endl;
-    }
-
-    auto tpc_range = tpcid_track_mmap.equal_range(tpc_id);
-
-    unsigned int best_id = 99999;
-    double min_chisq_df = 99999.0;
-    unsigned int best_ndf = 1;
-    for (auto it = tpc_range.first; it != tpc_range.second; ++it)
-    {
-      unsigned int track_id = it->second;
-
-      // note that the track no longer exists if it failed in the Acts fitter
-      _track = _track_map->get(track_id);
-
-      if (_track)
-      {
-        unsigned int si_index = UINT_MAX;
-        auto *si_seed = getSiliconSeed(_track);
-        if (si_seed)
-	  {
-	    si_index = _silicon_seed_map->find(si_seed);
-	  }
-	else
-	  {
-      if(Verbosity() > 1)
-      {
-	    std::cout << "      no silicon seed found " << std::endl;
-	  }
-    }
-	
-        if (_pp_mode)
-	  {
-	    if (!si_seed)
-	      {
-		// Tracks with no silicon seed in pp mode
-		if (_track->get_chisq() / _track->get_ndf() < min_chisq_df && _track->get_ndf() > min_ndf && _track->get_ndf() != UINT_MAX)
-		  {
-		    best_id = track_id;
-		    best_ndf = _track->get_ndf();	    
-		    double qual = _track->get_chisq() / _track->get_ndf();
-		    
-		    if (qual < quality_cut * 2)
-		      {
-			// keep this TPC only track
-			track_keep_list.insert(best_id);
-			ok_track++;
-			if (qual < quality_cut)
-			  {
-			    good_track++;
-			  }
-			
-			if (Verbosity() > 1)
-			  {
-			    std::cout << "        keep unmatched track tpc_id " << tpc_id << " given best_id " << best_id 
-				      << " best_ndf " << best_ndf << " chisq/ndf " << qual << std::endl;			
-			  }		    
-		      }
-		  }
-		
-		continue;
-	      }
-	    
-	  }
-	
-        // Find the remaining silicon matched track with the best chisq/ndf
-	
-        if (Verbosity() > 1)
-	  {
-          std::cout << "        track ID " << track_id << " tpc index " << tpc_id << " si index " << si_index << " crossing " << _track->get_crossing()
-                    << " chisq " << _track->get_chisq() << " ndf " << _track->get_ndf() << " min_chisq_df " << min_chisq_df << std::endl;
-        }
-
-        // only accept tracks with ndf > min_ndf - very small ndf means something went wrong, as does ndf undefined
-        if (_track->get_chisq() / _track->get_ndf() < min_chisq_df && _track->get_ndf() > min_ndf && _track->get_ndf() != UINT_MAX)
-        {
-          min_chisq_df = _track->get_chisq() / _track->get_ndf();
-          best_id = track_id;
-          best_ndf = _track->get_ndf();
-        }
-      }
-    }
-
-    if (best_id != 99999)
-    {
-      double qual = min_chisq_df;
-
-      if (Verbosity() > 1)
-      {
-        std::cout << "        best track for tpc_id " << tpc_id << " has track_id " << best_id << " best_ndf " << best_ndf << " chisq/ndf " << qual << std::endl;
-      }
-
-      if (qual < quality_cut * 2)
-      {
-        track_keep_list.insert(best_id);
-        ok_track++;
-        if (qual < quality_cut)
-        {
-          good_track++;
-        }
-      }
-    }
-    else
-    {
-      if (Verbosity() > 1)
-      {
-        std::cout << "        no track exists  for tpc_id " << tpc_id << std::endl;
-      }
+      std::cout << "        best track for tpc_id " << c.tpc_id << " has track_id " << c.track_id << " best_ndf " << c.ndf << " chisq/ndf " << c.quality << " si_id " << c.si_id << std::endl;
     }
   }
 
+  // TPC seeds that had candidates but ended up with no kept track
+  const unsigned int n_tpc_lost = candTpc.size() - usedTpc.size();
+
+  m_n_candidates += cands.size();
+  m_n_kept += ok_track;
+  m_n_rej_si += n_rej_si;
+  m_n_rej_clus += n_rej_clus;
+  m_n_tpc_lost += n_tpc_lost;
+
   if (Verbosity() > 0)
   {
+    std::cout << " candidates " << cands.size() << " kept " << ok_track
+              << " rejected by Si seed lock " << n_rej_si << " rejected by cluster lock " << n_rej_clus
+              << " TPC seeds lost " << n_tpc_lost << std::endl;
     std::cout << " Number of good tracks with qual < " << quality_cut << "  is " << good_track << " OK tracks " << ok_track << std::endl;
   }
 
@@ -246,6 +226,11 @@ int PHTrackCleaner::process_event(PHCompositeNode * /*topNode*/)
 
 int PHTrackCleaner::End(PHCompositeNode * /*topNode*/)
 {
+  std::cout << "PHTrackCleaner::End - Si seed exclusive " << m_si_seed_exclusive
+            << " cluster exclusive " << m_cluster_exclusive
+            << " | candidates " << m_n_candidates << " kept " << m_n_kept
+            << " rejected by Si seed lock " << m_n_rej_si << " rejected by cluster lock " << m_n_rej_clus
+            << " TPC seeds lost " << m_n_tpc_lost << std::endl;
   return Fun4AllReturnCodes::EVENT_OK;
 }
 

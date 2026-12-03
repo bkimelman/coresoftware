@@ -37,6 +37,9 @@ class PHTrackCleaner : public SubsysReco
   void set_pp_mode(const bool flag) { _pp_mode = flag; }
   void set_quality_cut(const float cut) { quality_cut = cut; }
 
+  void set_si_seed_exclusive(const bool flag) { m_si_seed_exclusive = flag; }
+  void set_cluster_exclusive(const bool flag) { m_cluster_exclusive = flag; }
+
  private:
   int GetNodes(PHCompositeNode *topNode);
   void findGhostTracks();
@@ -52,6 +55,15 @@ class PHTrackCleaner : public SubsysReco
   double min_ndf = 25;
   float quality_cut = 150.0;
   bool _pp_mode = false;
+  bool m_si_seed_exclusive = false;
+  bool m_cluster_exclusive = false;
+
+  // run totals for the exclusivity locks, printed in End()
+  unsigned long m_n_candidates = 0;  // fitted tracks passing the ndf and quality cuts
+  unsigned long m_n_kept = 0;        // tracks kept
+  unsigned long m_n_rej_si = 0;      // candidates rejected because their Si seed was already used
+  unsigned long m_n_rej_clus = 0;    // candidates rejected because a Si cluster was already used
+  unsigned long m_n_tpc_lost = 0;    // TPC seeds with candidates but no kept track
 };
 
 #endif  // PHTRACKCLEANER_H
